@@ -4,6 +4,7 @@
 
 #include <expected>
 #include <functional>
+#include <optional>
 
 #include <feature/contactless_offset/contactless_offset.hpp>
 #include <tool_index.hpp>
@@ -49,7 +50,7 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context = Context::Print,
 /// Does not prompt the user; on failure the tool's offset is left as it was.
 /// @param tool The tool to calibrate
 /// @param config The probing configuration to use
-std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config);
+std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config, Context context = Context::Print, bool persist_result = true);
 
 #if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
 /// Overwrite the sensor position in `config` with the calibrated value from the
@@ -59,14 +60,14 @@ std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalTool
 ///
 /// Single-coil only: the store holds one sensor position, while dual-coil has a
 /// separate coil per axis (TODO WP5.4: per-coil storage + migration).
-void apply_stored_sensor_position(tool_offset::ProbingConfig &config);
+void apply_stored_sensor_position(tool_offset::ProbingConfig &config, bool persist_correction = true, std::optional<xy_pos_t> stored_override = std::nullopt);
 #else
 /// Dual-coil counterpart of apply_stored_sensor_position: shift both coils and
 /// the Z-probe spot in `config` by the stored whole-sensor displacement, clamped
 /// so all shifted geometry stays within travel. A corrupt stored value (component
 /// over `sensor_displacement_error_threshold`) is reset to zero.
 /// @return the displacement actually applied
-xy_pos_t apply_stored_sensor_displacement(tool_offset::ProbingConfig &config);
+xy_pos_t apply_stored_sensor_displacement(tool_offset::ProbingConfig &config, bool persist_correction = true, std::optional<xy_pos_t> stored_override = std::nullopt);
 #endif
 
 /// True iff the contactless tool-offset hardware is reachable in this

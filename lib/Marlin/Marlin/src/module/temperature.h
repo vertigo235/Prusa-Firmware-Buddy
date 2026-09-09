@@ -102,6 +102,7 @@ struct TemperatureADCAccumulator {
 struct WaitForHotendParams {
   bool no_wait_for_cooling = true;  // Return instead of waiting when the hotend needs to cool down
   bool fan_cooling = false;         // Assist heating/cooling with the print fan while waiting
+  bool skip_on_request = false;     // Return when the active SkippableGCode operation requests a skip
   std::optional<float> early_return_temperature = std::nullopt; // Stop once this temperature is reached without changing the target; capped by the regular target wait (M109 `C`)
 };
 

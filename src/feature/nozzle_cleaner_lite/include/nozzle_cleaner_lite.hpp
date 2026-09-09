@@ -30,6 +30,7 @@ struct CleanArgs {
     std::optional<int16_t> probe_temp;
     bool cooldown;
     bool keep_target;
+    bool skip_on_request = false;
 };
 
 /// Home if needed, probe the cleaner's touchpoint reference point, run the

@@ -21,6 +21,7 @@
 #include <Marlin/src/feature/pressure_advance/pressure_advance_config.hpp>
 #include "loadcell.hpp"
 #include <feature/print_status_message/print_status_message_guard.hpp>
+#include <marlin_stubs/skippable_gcode.hpp>
 #include <logging/log.hpp>
 #include <raii/scope_guard.hpp>
 #include <config_store/store_definition.hpp>
@@ -211,9 +212,12 @@ bool clean(CleanArgs args) {
     move_to_machine_pos_xy(touchpoint_xy.x, touchpoint_xy.y, dive_feedrate);
 
     // reach the cleaning temperature before touching down
-    if (!thermalManager.wait_for_hotend(*tool, { .no_wait_for_cooling = false })) {
+    if (!thermalManager.wait_for_hotend(*tool, { .no_wait_for_cooling = false, .skip_on_request = args.skip_on_request })) {
         log_error(NozzleCleanerLite, "temperature wait failed");
         return false;
+    }
+    if (args.skip_on_request && skippable_gcode().is_running() && skippable_gcode().is_skip_requested()) {
+        return true;
     }
 
     const float probed_z = find_touchpoint_z();
@@ -280,9 +284,12 @@ bool clean(CleanArgs args) {
         move_to_machine_pos_z(probed_z + final_clearance_mm, leave_feedrate);
     });
 
-    if (!thermalManager.wait_for_hotend(*tool, { .no_wait_for_cooling = false })) {
+    if (!thermalManager.wait_for_hotend(*tool, { .no_wait_for_cooling = false, .skip_on_request = args.skip_on_request })) {
         log_error(NozzleCleanerLite, "cooling failed");
         return false;
+    }
+    if (args.skip_on_request && skippable_gcode().is_running() && skippable_gcode().is_skip_requested()) {
+        return true;
     }
 
     if (args.keep_target) {

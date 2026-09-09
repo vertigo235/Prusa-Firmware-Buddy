@@ -4,7 +4,10 @@
 
 #include <Marlin/src/gcode/gcode.h>
 #include <Marlin/src/module/motion.h>
+#include <Marlin/src/module/planner.h>
 #include <mapi/parking.hpp>
+#include <marlin_server.hpp>
+#include <feature/gcode_exception/gcode_exception.hpp>
 
 #include <option/has_toolchanger.h>
 #if HAS_TOOLCHANGER()
@@ -51,6 +54,9 @@ bool CalibrationPreamble::run() const {
         }
 
         on_step(Step::picking_tool);
+        if (marlin_server::aborting_or_aborted() || planner.draining() || gcode_exceptions().is_unwinding()) {
+            return false;
+        }
         // The bed is already lowered: skip the Z lift and don't return Z anywhere
         if (!prusa_toolchanger.pick_any_tool(tool_return_t::no_return, {}, tool_change_lift_t::no_lift, false)) {
             return false;
@@ -70,6 +76,9 @@ bool CalibrationPreamble::run() const {
 
         on_step(Step::parking_tool);
         if (current_tool->is_enabled()) {
+            if (marlin_server::aborting_or_aborted() || planner.draining() || gcode_exceptions().is_unwinding()) {
+                return false;
+            }
             // The bed is already lowered: skip the Z lift and don't return Z anywhere
             if (!prusa_toolchanger.tool_change(NoTool {}, tool_return_t::no_return, {}, tool_change_lift_t::no_lift, false)) {
                 return false;
@@ -77,6 +86,9 @@ bool CalibrationPreamble::run() const {
 
         } else {
     #if HAS_INDX()
+            if (marlin_server::aborting_or_aborted() || planner.draining() || gcode_exceptions().is_unwinding()) {
+                return false;
+            }
             // Dock not calibrated yet: park to the default dock position,
             // with a bump check first to make sure the dock is empty
             if (!prusa_toolchanger.manual_tool_park(*current_tool)) {

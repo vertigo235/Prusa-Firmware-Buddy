@@ -3,25 +3,43 @@
 #include <bsod/bsod.h>
 
 SkippableGCode::Guard::Guard() {
-    skippable_gcode().skip_requested_ = false;
-    [[maybe_unused]] const auto was_running = skippable_gcode().is_running_.exchange(true);
-    debug_assert(!was_running);
+    [[maybe_unused]] const auto previous_state = skippable_gcode().state_.exchange(State::running);
+    debug_assert(previous_state == State::idle);
 }
 SkippableGCode::Guard::~Guard() {
-    [[maybe_unused]] const auto was_running = skippable_gcode().is_running_.exchange(false);
-    debug_assert(was_running);
+    close();
 }
 
 bool SkippableGCode::Guard::is_skip_requested() const {
-    return skippable_gcode().skip_requested_.load();
+    return closed_ ? skip_was_requested_ : skippable_gcode().is_skip_requested();
+}
+
+bool SkippableGCode::Guard::close() {
+    if (closed_) {
+        return skip_was_requested_;
+    }
+
+    const auto previous_state = skippable_gcode().state_.exchange(State::idle);
+    [[maybe_unused]] const auto was_running = previous_state == State::running || previous_state == State::skip_requested;
+    debug_assert(was_running);
+
+    skip_was_requested_ = previous_state == State::skip_requested;
+    closed_ = true;
+    return skip_was_requested_;
 }
 
 bool SkippableGCode::is_running() const {
-    return is_running_.load();
+    const auto state = state_.load();
+    return state == State::running || state == State::skip_requested;
+}
+
+bool SkippableGCode::is_skip_requested() const {
+    return state_.load() == State::skip_requested;
 }
 
 void SkippableGCode::request_skip() {
-    skip_requested_ = true;
+    auto expected_state = State::running;
+    state_.compare_exchange_strong(expected_state, State::skip_requested);
 }
 
 SkippableGCode &skippable_gcode() {

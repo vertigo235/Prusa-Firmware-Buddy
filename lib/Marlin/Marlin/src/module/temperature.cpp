@@ -1181,6 +1181,10 @@ void Temperature::isr() {
           if (planner.draining()) break;
         #endif
 
+        if (params.skip_on_request && skippable_gcode().is_running() && skippable_gcode().is_skip_requested()) {
+          break;
+        }
+
         // Target temperature might be changed during the loop
         const auto current_target_temp = hotend.nozzle_target_temp();
         if (target_temp != current_target_temp) {

@@ -17,6 +17,7 @@
 #include <Marlin/src/module/probe.h>
 #include <Marlin/src/module/prusa/toolchanger.h>
 #include <marlin_server.hpp>
+#include <marlin_stubs/skippable_gcode.hpp>
 #include <common/printer_model.hpp>
 #include <common/fsm_base_types.hpp>
 #include <client_response.hpp>
@@ -153,17 +154,32 @@ ToolTemperatures get_tool_temperatures(PhysicalToolIndex physical_tool) {
     }
 }
 
+bool calibration_abort_requested() {
+    return marlin_server::aborting_or_aborted()
+        || planner.draining()
+        || gcode_exceptions().is_unwinding();
+}
+
+bool cooperative_skip_requested() {
+    return skippable_gcode().is_running()
+        && skippable_gcode().is_skip_requested()
+        && !calibration_abort_requested();
+}
+
 /// Set the hotend target and wait for it. When heating, return as soon as the temperature
 /// crosses the target, skipping the residency settle (M109 C-style) to save time.
 /// wait_temp triggers on current >= temp, so it must not be passed on a cool-down wait.
-void set_temp_and_wait_reached(PhysicalToolIndex tool, int16_t temp, bool fan_cooling = false) {
+/// Returns false when a cooperative print calibration skip was requested.
+bool set_temp_and_wait_reached(PhysicalToolIndex tool, int16_t temp, bool fan_cooling = false, bool skip_on_request = false) {
     thermalManager.setTargetHotend(temp, tool);
     const bool heating = thermalManager.degHotend(tool) < temp;
     thermalManager.wait_for_hotend(tool, {
                                              .no_wait_for_cooling = false,
                                              .fan_cooling = fan_cooling,
+                                             .skip_on_request = skip_on_request,
                                              .early_return_temperature = heating ? std::optional<float>(temp) : std::nullopt,
                                          });
+    return !skip_on_request || !cooperative_skip_requested();
 }
 
 /// Return a random float in [-r_param, +r_param]
@@ -183,7 +199,7 @@ float probe_z_at(const xy_pos_t &pos, uint8_t probe_count) {
 /// Park at nozzle cleaner and run the cleaning sequence.
 /// In `Calibration` context the nozzle cleaner is not yet calibrated (chicken-and-egg) so the
 /// auto-clean sequence is skipped; the caller has already prompted the user to clean manually.
-std::expected<void, tool_offset::FailureReason> prepare_tool(PhysicalToolIndex tool, [[maybe_unused]] tool_offset_calibration::Context context) {
+std::expected<void, tool_offset::FailureReason> prepare_tool(PhysicalToolIndex tool, tool_offset_calibration::Context context) {
     // Guard against a silently failed toolchange — do not drive to a parked tool's brush
     const std::optional<PhysicalToolIndex> selected = PhysicalToolIndex::currently_selected_opt();
     if (!selected.has_value() || selected.value() != tool) {
@@ -209,7 +225,9 @@ std::expected<void, tool_offset::FailureReason> prepare_tool(PhysicalToolIndex t
         }
 
         // Purge and clean at cleaning temperature
-        set_temp_and_wait_reached(tool, temps.cleaning);
+        if (!set_temp_and_wait_reached(tool, temps.cleaning, false, context == tool_offset_calibration::Context::Print)) {
+            return {};
+        }
         if (!nozzle_cleaner::load_and_execute(nozzle_cleaner::Sequence::purge_clean)) {
             return std::unexpected(tool_offset::FailureReason::cleaning_failed);
         }
@@ -223,7 +241,10 @@ std::expected<void, tool_offset::FailureReason> prepare_tool(PhysicalToolIndex t
         });
 
         // Deep clean at probing temperature
-        thermalManager.wait_for_hotend(tool, { .no_wait_for_cooling = false });
+        thermalManager.wait_for_hotend(tool, { .no_wait_for_cooling = false, .skip_on_request = context == tool_offset_calibration::Context::Print });
+        if (cooperative_skip_requested()) {
+            return {};
+        }
         if (!nozzle_cleaner::load_and_execute(nozzle_cleaner::Sequence::deep_clean)) {
             return std::unexpected(tool_offset::FailureReason::cleaning_failed);
         }
@@ -233,17 +254,19 @@ std::expected<void, tool_offset::FailureReason> prepare_tool(PhysicalToolIndex t
     } else {
         // Calibration context: nozzle was cleaned by the user and Z is not probed here. Heat
         // straight to the XY-probing temperature.
-        set_temp_and_wait_reached(tool, temps.xy_probing);
+        if (!set_temp_and_wait_reached(tool, temps.xy_probing, false, context == tool_offset_calibration::Context::Print)) {
+            return {};
+        }
     }
 #elif HAS_NOZZLE_CLEANER_LITE()
     // The lite cleaner self-locates and heats internally, so unlike the full
     // cleaner it needs no separate Calibration-context handling.
     if (nozzle_cleaner_lite::is_available()) {
-        if (!nozzle_cleaner_lite::clean({ .cleaning_temp = temps.cleaning, .probe_temp = temps.z_probing, .cooldown = true, .keep_target = true })) {
+        if (!nozzle_cleaner_lite::clean({ .cleaning_temp = temps.cleaning, .probe_temp = temps.z_probing, .cooldown = true, .keep_target = true, .skip_on_request = context == tool_offset_calibration::Context::Print })) {
             return std::unexpected(tool_offset::FailureReason::cleaning_failed);
         }
-    } else {
-        set_temp_and_wait_reached(tool, temps.z_probing);
+    } else if (!set_temp_and_wait_reached(tool, temps.z_probing, false, context == tool_offset_calibration::Context::Print)) {
+        return {};
     }
 #else
     #error "Not defined behavior for this printer configuration"
@@ -343,13 +366,52 @@ PhysicalToolSet collect_all_enabled_tools() {
     return seen;
 }
 
-/// Reset Z tool offsets to zero (runtime + EEPROM) to avoid corruption from previous prints
-void reset_z_tool_offsets() {
+struct CalibrationSnapshot {
+    std::array<xyz_pos_t, PhysicalToolIndex::count> tool_offsets {};
+    xyz_pos_t applied_offset {};
+#if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
+    xy_pos_t sensor_position {};
+#else
+    xy_pos_t sensor_displacement {};
+#endif
+};
+
+CalibrationSnapshot capture_calibration_snapshot() {
+    CalibrationSnapshot snapshot;
+    for (auto tool : PhysicalToolIndex::all()) {
+        snapshot.tool_offsets[tool.to_raw()] = hotend_offset[tool];
+    }
+    snapshot.applied_offset = hotend_currently_applied_offset;
+#if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
+    snapshot.sensor_position = config_store().tool_offset_sensor_position.get();
+#else
+    snapshot.sensor_displacement = config_store().tool_offset_sensor_displacement.get();
+#endif
+    return snapshot;
+}
+
+void restore_calibration_snapshot(const CalibrationSnapshot &snapshot) {
+    for (auto tool : PhysicalToolIndex::all()) {
+        hotend_offset[tool] = snapshot.tool_offsets[tool.to_raw()];
+    }
+    hotend_currently_applied_offset = snapshot.applied_offset;
+#if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
+    config_store().tool_offset_sensor_position.set(snapshot.sensor_position);
+#else
+    config_store().tool_offset_sensor_displacement.set(snapshot.sensor_displacement);
+#endif
+    prusa_toolchanger.save_tool_offsets();
+}
+
+/// Reset Z tool offsets (runtime, and optionally EEPROM) to avoid corruption from previous prints.
+void reset_z_tool_offsets(bool persist_result) {
     for (auto tool : PhysicalToolIndex::all()) {
         hotend_offset[tool].z = 0;
     }
     hotend_currently_applied_offset.z = 0;
-    prusa_toolchanger.save_tool_offsets();
+    if (persist_result) {
+        prusa_toolchanger.save_tool_offsets();
+    }
 }
 
 /// Constant for the whole run
@@ -463,6 +525,9 @@ std::expected<void, tool_offset::FailureReason> Pass::measure_tool(PhysicalToolI
         log_error(ToolOffsetCalib, "Tool %u could not be prepared (step %u)", tool.to_raw(), step);
         return std::unexpected(prepared.error());
     }
+    if (cooperative_skip_requested()) {
+        return {};
+    }
 
     // The Abort button quick-stops the planner (sets draining()), which is what broke the
     // heat-up wait above. The probe/scan below can't run while draining anyway.
@@ -516,8 +581,11 @@ std::expected<void, tool_offset::FailureReason> Pass::measure_tool(PhysicalToolI
 
     // Note: If we would first calibrate XY offset, it should then give us more precise interpolation on the ghetto MBL line
     // but there is a trade off with filament oozing during calibration
-    if (const auto measured = tool_offset_calibration::calibrate_xy_offset(tool, probing_config_); !measured) {
+    if (const auto measured = tool_offset_calibration::calibrate_xy_offset(tool, probing_config_, params_.context, params_.context != tool_offset_calibration::Context::Print); !measured) {
         return std::unexpected(measured.error());
+    }
+    if (cooperative_skip_requested()) {
+        return {};
     }
 
     measured_.set(tool.to_raw());
@@ -528,7 +596,7 @@ std::expected<void, tool_offset::FailureReason> Pass::measure_tool(PhysicalToolI
 
 namespace tool_offset_calibration {
 
-std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config) {
+std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config, Context context, bool persist_result) {
     if (!is_hardware_available()) {
         bsod("Tool offset sensor requested, but not available on this printer");
     }
@@ -563,13 +631,20 @@ std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalTool
     offset_for_measurement.y = std::clamp(offset_for_measurement.y, static_cast<float>(Y_MIN_OFFSET), static_cast<float>(Y_MAX_OFFSET));
     // Zero hotend offset and currently applied offset
     const xyz_pos_t applied_before = hotend_currently_applied_offset;
+    const auto restore_offsets = [&] {
+        hotend_offset[tool] = xyz_pos_t { current_ho.x, current_ho.y, current_ho.z };
+        hotend_currently_applied_offset = applied_before;
+    };
     reset_hotend_offset(tool);
     hotend_currently_applied_offset = xyz_pos_t {};
 
     // wait for calibration temperature (if probing is higher than upper limit)
     // Restore temp is one level above in run()
     const ToolTemperatures temps = get_tool_temperatures(tool);
-    set_temp_and_wait_reached(tool, temps.xy_probing, /*fan_cooling=*/true);
+    if (!set_temp_and_wait_reached(tool, temps.xy_probing, /*fan_cooling=*/true, context == Context::Print)) {
+        restore_offsets();
+        return {};
+    }
 
     log_info(ToolOffsetCalib, "XY offset measurement");
     const auto result = tool_offset::measure_current_tool_offset(config, offset_for_measurement);
@@ -577,8 +652,7 @@ std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalTool
         // The measurement logs what went wrong; here we only care that it did.
         log_error(ToolOffsetCalib, "XY offset measurement failed for tool %u", tool.to_raw());
         // Leave the offsets as they were, so a retry measures under the same conditions
-        hotend_offset[tool] = xyz_pos_t { current_ho.x, current_ho.y, current_ho.z };
-        hotend_currently_applied_offset = applied_before;
+        restore_offsets();
         return std::unexpected(result.error());
     }
 
@@ -587,22 +661,26 @@ std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalTool
     hotend_offset[tool].x = result->x;
     hotend_offset[tool].y = result->y;
     hotend_offset[tool].z = current_ho.z;
-    prusa_toolchanger.save_tool_offset(tool);
+    if (persist_result) {
+        prusa_toolchanger.save_tool_offset(tool);
+    }
     hotend_currently_applied_offset = hotend_offset[tool];
     return {};
 }
 
 #if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
-void apply_stored_sensor_position(tool_offset::ProbingConfig &config) {
+void apply_stored_sensor_position(tool_offset::ProbingConfig &config, bool persist_correction, std::optional<xy_pos_t> stored_override) {
     const xy_pos_t configured { config.coil_x.position.x, config.coil_x.position.y };
-    const auto stored = config_store().tool_offset_sensor_position.get();
+    const auto stored = stored_override.value_or(config_store().tool_offset_sensor_position.get());
     if (std::abs(stored.x - configured.x) > config.sensor_position_error_threshold || std::abs(stored.y - configured.y) > config.sensor_position_error_threshold) {
         log_error(ToolOffsetCalib, "Stored sensor position (X=%.1f Y=%.1f) is too far from default (X=%.1f Y=%.1f), fallback to default values",
             static_cast<double>(stored.x),
             static_cast<double>(stored.y),
             static_cast<double>(configured.x),
             static_cast<double>(configured.y));
-        config_store().tool_offset_sensor_position.set(configured);
+        if (persist_correction && !stored_override) {
+            config_store().tool_offset_sensor_position.set(configured);
+        }
         metric_record_custom(&metric_sensor_pos, " x=%.3f,y=%.3f",
             static_cast<double>(configured.x),
             static_cast<double>(configured.y));
@@ -612,14 +690,16 @@ void apply_stored_sensor_position(tool_offset::ProbingConfig &config) {
     tool_offset::set_single_coil_position(config, stored);
 }
 #else
-xy_pos_t apply_stored_sensor_displacement(tool_offset::ProbingConfig &config) {
-    const xy_pos_t stored = config_store().tool_offset_sensor_displacement.get();
+xy_pos_t apply_stored_sensor_displacement(tool_offset::ProbingConfig &config, bool persist_correction, std::optional<xy_pos_t> stored_override) {
+    const xy_pos_t stored = stored_override.value_or(config_store().tool_offset_sensor_displacement.get());
     if (std::abs(stored.x) > config.sensor_displacement_error_threshold || std::abs(stored.y) > config.sensor_displacement_error_threshold) {
         log_error(ToolOffsetCalib, "Stored sensor displacement (X=%.1f Y=%.1f) too large, resetting to zero",
             static_cast<double>(stored.x),
             static_cast<double>(stored.y));
         const xy_pos_t zero { { { 0.f, 0.f } } };
-        config_store().tool_offset_sensor_displacement.set(zero);
+        if (persist_correction && !stored_override) {
+            config_store().tool_offset_sensor_displacement.set(zero);
+        }
         metric_record_custom(&metric_sensor_displacement, " x=%.3f,y=%.3f",
             static_cast<double>(zero.x),
             static_cast<double>(zero.y));
@@ -665,26 +745,83 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
         bsod("Tool offset sensor requested, but not available on this printer");
     }
 
+    const bool transactional = context == Context::Print;
+
     // PrintStatusMessageGuard is only meaningful while a print is running; in Calibration context
     // a wizard FSM drives the UI, so leave the status bar alone.
     std::optional<PrintStatusMessageGuard> status_guard;
     if (context == Context::Print) {
         status_guard.emplace();
     }
-    reset_z_tool_offsets(); // Clear old Z offsets to avoid interference with calibration
 
-    log_info(ToolOffsetCalib, "Starting tool offset calibration");
+    // The GUI exposes the running operation as a Skip action while this guard is alive. Keep the
+    // guard limited to G427 invoked from a print; calibration wizards retain their existing behavior.
+    std::optional<SkippableGCode::Guard> skippable_operation;
+    if (context == Context::Print) {
+        skippable_operation.emplace();
+    }
 
-    // Restore the originally picked tool on any exit path
+    const CalibrationSnapshot snapshot = capture_calibration_snapshot();
     const auto original_tool = PhysicalToolIndex::currently_selected();
+    bool skip_requested = false;
+    bool calibration_completed = false;
+    bool restore_tool_failed = false;
+
+    const auto operation_skip_requested = [&] {
+        return skippable_operation.has_value() && cooperative_skip_requested();
+    };
+
+    const auto accept_skip = [&] {
+        if (!operation_skip_requested()) {
+            return false;
+        }
+        skip_requested = true;
+        log_info(ToolOffsetCalib, "Tool offset calibration skipped by user");
+        return true;
+    };
+
+    // Restore the originally picked tool on any exit path. On a cooperative skip or failed
+    // Print-context calibration, restore the complete pre-calibration snapshot so no partial
+    // result is committed.
     ScopeGuard restore_tool([&] {
-        if (!tool_change(stdext::to_variant(original_tool), tool_return_t::no_return)) {
-            log_error(ToolOffsetCalib, "Failed to restore original tool");
+        // Atomically consume a request made after the last normal checkpoint and close the
+        // operation before cleanup so a late request cannot race with persistence.
+        if (skippable_operation.has_value()) {
+            const bool late_skip = skippable_operation->close();
+            if (late_skip && !skip_requested) {
+                log_info(ToolOffsetCalib, "Tool offset calibration skipped by user");
+            }
+            skip_requested |= late_skip;
+            skippable_operation.reset();
         }
 
-        // Do not allow RAM-EEPROM mismatch of tool offsets, save whatever is currently set, even if we fail
-        prusa_toolchanger.save_tool_offsets();
+        const bool aborting = calibration_abort_requested();
+        if (!aborting) {
+            if (!tool_change(stdext::to_variant(original_tool), tool_return_t::no_return)) {
+                log_error(ToolOffsetCalib, "Failed to restore original tool");
+                restore_tool_failed = true;
+            }
+        }
+
+        if (transactional && (skip_requested || !calibration_completed)) {
+            restore_calibration_snapshot(snapshot);
+        } else {
+            // Do not allow RAM-EEPROM mismatch of tool offsets, save whatever is currently set, even if we fail.
+            prusa_toolchanger.save_tool_offsets();
+        }
+
+        if (context == Context::Print && restore_tool_failed) {
+            // Do not let a failed cleanup turn a requested skip or successful calibration into
+            // a continuation with an unknown tool state.
+            marlin_server::print_abort();
+        }
     });
+
+    // Clear old Z offsets to avoid interference with calibration. Print-context runs defer all
+    // offset persistence until the calibration has completed successfully.
+    reset_z_tool_offsets(!transactional);
+
+    log_info(ToolOffsetCalib, "Starting tool offset calibration");
 
     // Get the nozzle clear of the bed/sensor on any failure exit
     // Noop while unwinding and appending 5mm lift when print is being aborted
@@ -768,11 +905,21 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
         .context = context,
     };
 
+#if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
+    std::optional<xy_pos_t> pending_sensor_position;
+#else
+    std::optional<xy_pos_t> pending_sensor_displacement;
+#endif
+
     // Each pass runs the per-tool measurement loop followed by the sensor-position
     // check. Per-tool failures are retried inside the loop for that tool only; if
     // the sensor-position check fails and the user chooses Retry, the whole pass
     // restarts with offsets reset.
     while (true) {
+        if (accept_skip()) {
+            return true;
+        }
+
         // Re-derive the probing config from defaults each pass: a previous pass's
         // drift correction may have updated the stored values, and the dual-coil
         // displacement application shifts the config additively.
@@ -780,9 +927,10 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
 #if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
         // The stored sensor position tracks a single coil; dual-coil (XLS) would
         // need two stored positions (TODO WP5.4: per-coil storage + migration).
-        apply_stored_sensor_position(probing_config);
+        // During a print, keep corrections in RAM until the complete calibration commits.
+        apply_stored_sensor_position(probing_config, !transactional, pending_sensor_position);
 #else
-        const xy_pos_t applied_sensor_displacement = apply_stored_sensor_displacement(probing_config);
+        const xy_pos_t applied_sensor_displacement = apply_stored_sensor_displacement(probing_config, !transactional, pending_sensor_displacement);
 #endif
         reset_hotend_offsets();
         hotend_currently_applied_offset = xyz_pos_t {};
@@ -793,6 +941,13 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
         for (auto tool : PhysicalToolIndex::all().skip_all_disabled()) {
             if (!used_physical_tools.test(tool.to_raw())) {
                 continue;
+            }
+
+            if (calibration_abort_requested()) {
+                return false;
+            }
+            if (accept_skip()) {
+                return true;
             }
 
             // Sent before every attempt: a failure prompt leaves the wizard FSM in the failure phase
@@ -813,9 +968,16 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
                 return false;
             }
 
+            if (accept_skip() || calibration_abort_requested()) {
+                return !calibration_abort_requested();
+            }
+
             if (!tool_change(stdext::to_variant(tool), tool_return_t::no_return)) {
                 log_error(ToolOffsetCalib, "Tool change to tool %u failed", tool.to_raw());
                 return false;
+            }
+            if (accept_skip() || calibration_abort_requested()) {
+                return !calibration_abort_requested();
             }
 
 #if HAS_NOZZLE_CLEANER_LITE() && PRINTER_IS_PRUSA_XL()
@@ -833,6 +995,12 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
             while (true) {
                 const auto attempt = pass.measure_tool(tool, step);
                 if (attempt) {
+                    if (accept_skip()) {
+                        return true;
+                    }
+                    if (calibration_abort_requested()) {
+                        return false;
+                    }
                     break;
                 }
                 if (prompt_retry(phase_for(attempt.error()), tool, context) != Response::Retry) {
@@ -849,6 +1017,9 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
                 if (!tool_change(stdext::to_variant(tool), tool_return_t::no_return)) {
                     log_error(ToolOffsetCalib, "Tool change to tool %u failed", tool.to_raw());
                     return false;
+                }
+                if (accept_skip() || calibration_abort_requested()) {
+                    return !calibration_abort_requested();
                 }
             }
 
@@ -888,11 +1059,14 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
                 // The coil position is where the scan was conducted (either the stored value or the
                 // default, depending on what apply_stored_sensor_position resolved to).
                 const xyz_pos_t &scanned_at = probing_config.coil_x.position;
-                const MachinePosXY new_sensor_position { (scanned_at - average_offset).xy() };
+                const xy_pos_t new_sensor_position { { { scanned_at.x - average_offset.x, scanned_at.y - average_offset.y } } };
                 log_info(ToolOffsetCalib, "Updating stored sensor position: (%.3f, %.3f) -> (%.3f, %.3f)",
                     static_cast<double>(scanned_at.x), static_cast<double>(scanned_at.y),
                     static_cast<double>(new_sensor_position.x), static_cast<double>(new_sensor_position.y));
-                config_store().tool_offset_sensor_position.set(new_sensor_position);
+                pending_sensor_position = new_sensor_position;
+                if (!transactional) {
+                    config_store().tool_offset_sensor_position.set(new_sensor_position);
+                }
                 metric_record_custom(&metric_sensor_pos, " x=%.3f,y=%.3f",
                     static_cast<double>(new_sensor_position.x),
                     static_cast<double>(new_sensor_position.y));
@@ -933,7 +1107,10 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
                 log_info(ToolOffsetCalib, "Updating stored sensor displacement: (%.3f, %.3f) -> (%.3f, %.3f)",
                     static_cast<double>(applied_sensor_displacement.x), static_cast<double>(applied_sensor_displacement.y),
                     static_cast<double>(new_displacement.x), static_cast<double>(new_displacement.y));
-                config_store().tool_offset_sensor_displacement.set(new_displacement);
+                pending_sensor_displacement = new_displacement;
+                if (!transactional) {
+                    config_store().tool_offset_sensor_displacement.set(new_displacement);
+                }
                 metric_record_custom(&metric_sensor_displacement, " x=%.3f,y=%.3f",
                     static_cast<double>(new_displacement.x),
                     static_cast<double>(new_displacement.y));
@@ -969,6 +1146,24 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
             return false;
         }
 
+        if (accept_skip()) {
+            return true;
+        }
+
+        // Commit deferred sensor geometry only after every validation has passed.
+        if (transactional) {
+#if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
+            if (pending_sensor_position) {
+                config_store().tool_offset_sensor_position.set(*pending_sensor_position);
+            }
+#else
+            if (pending_sensor_displacement) {
+                config_store().tool_offset_sensor_displacement.set(*pending_sensor_displacement);
+            }
+#endif
+        }
+
+        calibration_completed = true;
         log_info(ToolOffsetCalib, "Tool offset calibration done");
         raise_z_on_failure.disarm();
         return true;
