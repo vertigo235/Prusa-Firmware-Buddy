@@ -63,8 +63,11 @@ void GcodeSuite::G426() {
         return;
     }
 
-    if (tool_offset_calibration::calibrate_xy_offset(selected_tool.value(), config)) {
+    const auto result = tool_offset_calibration::calibrate_xy_offset(selected_tool.value(), config);
+    if (result == tool_offset_calibration::CalibrationResult::succeeded) {
         SERIAL_ECHOLN("G426 completed successfully");
+    } else if (result == tool_offset_calibration::CalibrationResult::continued_with_snapshot) {
+        SERIAL_ECHOLN("G426 continued with previous offsets");
     } else {
         SERIAL_ECHOLN("G426 failed");
     }

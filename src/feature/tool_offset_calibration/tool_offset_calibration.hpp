@@ -20,7 +20,13 @@ inline constexpr float FAILURE_Z_RAISE = 5.0f;
 /// user to clean nozzles manually and there is no active print to abort on failure.
 enum class Context {
     Print, ///< Invoked from a running print (G427). Auto-cleans via nozzle cleaner; aborts print on failure. Calibrates only the tools the print uses.
-    Calibration, ///< Invoked from a calibration wizard. Skips auto-clean; failure just returns false. Calibrates all enabled tools.
+    Calibration, ///< Invoked from a calibration wizard. Skips auto-clean; failure returns false. Continue restores the pre-calibration snapshot. Calibrates all enabled tools.
+};
+
+enum class CalibrationResult : uint8_t {
+    failed,
+    succeeded,
+    continued_with_snapshot, ///< The user chose to retain the values captured before calibration.
 };
 
 /// Snapshot of where the calibration is in its per-tool loop.
@@ -47,10 +53,11 @@ using ProgressCallback = std::function<bool(const ProgressReport &)>;
 bool run(uint8_t r_param, uint8_t probe_count, Context context = Context::Print, const ProgressCallback &progress_cb = {});
 
 /// Run XY offset calibration for a single tool, without touching Z offset or other tools.
-/// Does not prompt the user; on failure the tool's offset is left as it was.
 /// @param tool The tool to calibrate
 /// @param config The probing configuration to use
-std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config, Context context = Context::Print, bool persist_result = true);
+/// @param context see Context
+/// @return the result of the calibration attempt
+CalibrationResult calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config, Context context = Context::Print, bool persist_result = true);
 
 #if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
 /// Overwrite the sensor position in `config` with the calibrated value from the

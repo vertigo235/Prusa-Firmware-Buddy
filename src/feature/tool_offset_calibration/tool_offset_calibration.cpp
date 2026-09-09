@@ -275,8 +275,8 @@ std::expected<void, tool_offset::FailureReason> prepare_tool(PhysicalToolIndex t
 }
 
 /// Park the head with low Z at the front so the user can inspect/clean the nozzle
-/// and prompt with Retry/Abort. `tool` is the tool the failure is attributed to, if any.
-/// Returns: Response::Retry on a successful retry path, Response::Abort otherwise.
+/// and prompt with Retry/Continue/Abort. `tool` is the tool the failure is attributed to, if any.
+/// Returns the selected response; Continue means keep the pre-calibration snapshot.
 Response prompt_retry(PhaseToolOffsetsCalibration phase, std::optional<PhysicalToolIndex> tool, tool_offset_calibration::Context context) {
     // If the user already aborted, skip the dialog and the parking move. This covers a stopped
     // print as well as a calibration-wizard Abort, which quick-stops the planner (-> draining()).
@@ -291,14 +291,15 @@ Response prompt_retry(PhaseToolOffsetsCalibration phase, std::optional<PhysicalT
     // From a print this opens the calibration FSM just for the prompt; in the wizard the FSM is
     // already open and the holder only changes its phase.
     marlin_server::FSM_Holder holder(phase, fsm::serialize_data(tool));
-    if (marlin_server::wait_for_response(phase) != Response::Retry) {
-        if (context == tool_offset_calibration::Context::Print) {
-            marlin_server::print_abort();
-        }
-        return Response::Abort;
+    const Response response = marlin_server::wait_for_response(phase);
+    if (response == Response::Retry || response == Response::Continue) {
+        return response;
     }
 
-    return Response::Retry;
+    if (context == tool_offset_calibration::Context::Print) {
+        marlin_server::print_abort();
+    }
+    return Response::Abort;
 }
 
 /// The screen a failed attempt is reported on. Presentation is decided here and
@@ -325,6 +326,19 @@ PhaseToolOffsetsCalibration phase_for(tool_offset::FailureReason reason) {
         break;
     }
     return PhaseToolOffsetsCalibration::tool_failed;
+}
+
+/// Prompt for a retry and re-run the preparation step when requested.
+Response prompt_retry_with_cleaning(PhysicalToolIndex tool, tool_offset_calibration::Context context) {
+    auto response = prompt_retry(PhaseToolOffsetsCalibration::tool_failed, tool, context);
+    while (response == Response::Retry) {
+        if (const auto prepared = prepare_tool(tool, context); prepared) {
+            return Response::Retry;
+        }
+        log_error(ToolOffsetCalib, "Nozzle cleaning failed");
+        response = prompt_retry(PhaseToolOffsetsCalibration::tool_failed, tool, context);
+    }
+    return response;
 }
 
 using PhysicalToolSet = std::bitset<PhysicalToolIndex::count>;
@@ -490,6 +504,8 @@ public:
 
     /// Tools whose offsets have been measured in this pass
     const PhysicalToolSet &measured() const { return measured_; }
+    bool continued_with_snapshot() const { return continued_with_snapshot_; }
+    bool calibration_failed() const { return calibration_failed_; }
 
 private:
     /// Probe Z at the given mapped index position (with jitter)
@@ -500,6 +516,8 @@ private:
     ProbeResult ref_first_ {};
     ProbeResult ref_last_ {};
     PhysicalToolSet measured_;
+    bool continued_with_snapshot_ = false;
+    bool calibration_failed_ = false;
 };
 
 std::optional<ProbeResult> Pass::probe_at(PhysicalToolIndex tool, uint8_t probe_index) const {
@@ -581,8 +599,14 @@ std::expected<void, tool_offset::FailureReason> Pass::measure_tool(PhysicalToolI
 
     // Note: If we would first calibrate XY offset, it should then give us more precise interpolation on the ghetto MBL line
     // but there is a trade off with filament oozing during calibration
-    if (const auto measured = tool_offset_calibration::calibrate_xy_offset(tool, probing_config_, params_.context, params_.context != tool_offset_calibration::Context::Print); !measured) {
-        return std::unexpected(measured.error());
+    const auto calibration_result = tool_offset_calibration::calibrate_xy_offset(tool, probing_config_, params_.context, params_.context != tool_offset_calibration::Context::Print);
+    if (calibration_result == tool_offset_calibration::CalibrationResult::failed) {
+        calibration_failed_ = true;
+        return {};
+    }
+    if (calibration_result == tool_offset_calibration::CalibrationResult::continued_with_snapshot) {
+        continued_with_snapshot_ = true;
+        return {};
     }
     if (cooperative_skip_requested()) {
         return {};
@@ -596,18 +620,18 @@ std::expected<void, tool_offset::FailureReason> Pass::measure_tool(PhysicalToolI
 
 namespace tool_offset_calibration {
 
-std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config, Context context, bool persist_result) {
+CalibrationResult calibrate_xy_offset(PhysicalToolIndex tool, const tool_offset::ProbingConfig &config, Context context, bool persist_result) {
     if (!is_hardware_available()) {
         bsod("Tool offset sensor requested, but not available on this printer");
     }
     const auto selected_tool = stdext::get_optional<PhysicalToolIndex>(PhysicalToolIndex::currently_selected());
     if (!selected_tool.has_value()) {
         log_error(ToolOffsetCalib, "failed: no tool selected");
-        return std::unexpected(tool_offset::FailureReason::tool_not_picked);
+        return CalibrationResult::failed;
     }
     if (tool != selected_tool.value()) {
         log_error(ToolOffsetCalib, "Selected tool must be picked");
-        return std::unexpected(tool_offset::FailureReason::tool_not_picked);
+        return CalibrationResult::failed;
     }
 
     // Reset planner state
@@ -638,34 +662,49 @@ std::expected<void, tool_offset::FailureReason> calibrate_xy_offset(PhysicalTool
     reset_hotend_offset(tool);
     hotend_currently_applied_offset = xyz_pos_t {};
 
-    // wait for calibration temperature (if probing is higher than upper limit)
-    // Restore temp is one level above in run()
-    const ToolTemperatures temps = get_tool_temperatures(tool);
-    if (!set_temp_and_wait_reached(tool, temps.xy_probing, /*fan_cooling=*/true, context == Context::Print)) {
-        restore_offsets();
-        return {};
-    }
+    while (true) {
+        // wait for calibration temperature (if probing is higher than upper limit)
+        // Restore temp is one level above in run()
+        const ToolTemperatures temps = get_tool_temperatures(tool);
+        if (!set_temp_and_wait_reached(tool, temps.xy_probing, /*fan_cooling=*/true, context == Context::Print)) {
+            restore_offsets();
+            return CalibrationResult::succeeded;
+        }
 
-    log_info(ToolOffsetCalib, "XY offset measurement");
-    const auto result = tool_offset::measure_current_tool_offset(config, offset_for_measurement);
-    if (!result.has_value()) {
-        // The measurement logs what went wrong; here we only care that it did.
+        log_info(ToolOffsetCalib, "XY offset measurement");
+        const auto result = tool_offset::measure_current_tool_offset(config, offset_for_measurement);
+        if (result.has_value()) {
+            log_info(ToolOffsetCalib, "Measured XY offset: X=%.3f Y=%.3f", static_cast<double>(result->x), static_cast<double>(result->y));
+            // Store newly measured offsets only for XY, keep actual for Z
+            hotend_offset[tool].x = result->x;
+            hotend_offset[tool].y = result->y;
+            hotend_offset[tool].z = current_ho.z;
+            if (persist_result) {
+                prusa_toolchanger.save_tool_offset(tool);
+            }
+            hotend_currently_applied_offset = hotend_offset[tool];
+            return CalibrationResult::succeeded;
+        }
+
         log_error(ToolOffsetCalib, "XY offset measurement failed for tool %u", tool.to_raw());
-        // Leave the offsets as they were, so a retry measures under the same conditions
-        restore_offsets();
-        return std::unexpected(result.error());
-    }
+        const auto response = prompt_retry_with_cleaning(tool, context);
+        if (response != Response::Retry) {
+            restore_offsets();
+            if (response == Response::Continue) {
+                log_info(ToolOffsetCalib, "Continuing with previous XY offsets for tool %u", tool.to_raw());
+                return CalibrationResult::continued_with_snapshot;
+            }
+            log_error(ToolOffsetCalib, "User aborted XY offset calibration for tool %u", tool.to_raw());
+            return CalibrationResult::failed;
+        }
+        log_info(ToolOffsetCalib, "User requested XY offset retry for tool %u", tool.to_raw());
 
-    log_info(ToolOffsetCalib, "Measured XY offset: X=%.3f Y=%.3f", static_cast<double>(result->x), static_cast<double>(result->y));
-    // Store newly measured offsets only for XY, keep actual for Z
-    hotend_offset[tool].x = result->x;
-    hotend_offset[tool].y = result->y;
-    hotend_offset[tool].z = current_ho.z;
-    if (persist_result) {
-        prusa_toolchanger.save_tool_offset(tool);
+#if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
+        // Re-park over the sensor before re-entering the loop.
+        do_blocking_move_to_z(config.coil_x.position.z + config.safe_z_height);
+        do_blocking_move_to_xy(config.coil_x.position.x, config.coil_x.position.y);
+#endif
     }
-    hotend_currently_applied_offset = hotend_offset[tool];
-    return {};
 }
 
 #if TOOL_OFFSET_SENSOR_GEOMETRY_IS_SINGLE_COIL()
@@ -764,6 +803,7 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
     const CalibrationSnapshot snapshot = capture_calibration_snapshot();
     const auto original_tool = PhysicalToolIndex::currently_selected();
     bool skip_requested = false;
+    bool continue_with_snapshot = false;
     bool calibration_completed = false;
     bool restore_tool_failed = false;
 
@@ -803,7 +843,7 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
             }
         }
 
-        if (transactional && (skip_requested || !calibration_completed)) {
+        if (continue_with_snapshot || (transactional && (skip_requested || !calibration_completed))) {
             restore_calibration_snapshot(snapshot);
         } else {
             // Do not allow RAM-EEPROM mismatch of tool offsets, save whatever is currently set, even if we fail.
@@ -995,6 +1035,13 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
             while (true) {
                 const auto attempt = pass.measure_tool(tool, step);
                 if (attempt) {
+                    if (pass.continued_with_snapshot()) {
+                        continue_with_snapshot = true;
+                        return true;
+                    }
+                    if (pass.calibration_failed()) {
+                        return false;
+                    }
                     if (accept_skip()) {
                         return true;
                     }
@@ -1003,7 +1050,12 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
                     }
                     break;
                 }
-                if (prompt_retry(phase_for(attempt.error()), tool, context) != Response::Retry) {
+                const auto response = prompt_retry(phase_for(attempt.error()), tool, context);
+                if (response != Response::Retry) {
+                    if (response == Response::Continue) {
+                        continue_with_snapshot = true;
+                        return true;
+                    }
                     return false;
                 }
                 log_info(ToolOffsetCalib, "Retrying tool %u (step %u)", tool.to_raw(), step);
@@ -1036,8 +1088,13 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
                 log_error(ToolOffsetCalib, "XY offset spread too large: X=%.3f Y=%.3f (limit %.3f)",
                     static_cast<double>(spread.x), static_cast<double>(spread.y), static_cast<double>(MAX_XY_OFFSET_DIFFERENCE));
                 log_biggest_outlier(outlier, axis);
-                if (prompt_retry(PhaseToolOffsetsCalibration::unsafe_xy_offset, outlier, context) == Response::Retry) {
+                const auto response = prompt_retry(PhaseToolOffsetsCalibration::unsafe_xy_offset, outlier, context);
+                if (response == Response::Retry) {
                     continue;
+                }
+                if (response == Response::Continue) {
+                    continue_with_snapshot = true;
+                    return true;
                 }
                 return false;
             }
@@ -1050,8 +1107,13 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
             // TODO WP5.4: per-coil stored positions + the config-store migration.
             const xyz_pos_t average_offset = offsets_average(pass.measured());
             if (std::abs(average_offset.x) > probing_config.sensor_position_error_threshold || std::abs(average_offset.y) > probing_config.sensor_position_error_threshold) {
-                if (prompt_retry(PhaseToolOffsetsCalibration::unsafe_sensor_position, std::nullopt, context) == Response::Retry) {
+                const auto response = prompt_retry(PhaseToolOffsetsCalibration::unsafe_sensor_position, std::nullopt, context);
+                if (response == Response::Retry) {
                     continue;
+                }
+                if (response == Response::Continue) {
+                    continue_with_snapshot = true;
+                    return true;
                 }
                 return false;
             } else if (std::abs(average_offset.x) > probing_config.sensor_position_update_threshold || std::abs(average_offset.y) > probing_config.sensor_position_update_threshold) {
@@ -1098,8 +1160,13 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
             if (std::abs(average_offset.x) > probing_config.sensor_displacement_error_threshold || std::abs(average_offset.y) > probing_config.sensor_displacement_error_threshold) {
                 // in actual configuration this code is dead
                 // TODO: reanalyze the need for this once calibration sequence is finalized for BFW-8420
-                if (prompt_retry(PhaseToolOffsetsCalibration::unsafe_sensor_position, std::nullopt, context) == Response::Retry) {
+                const auto response = prompt_retry(PhaseToolOffsetsCalibration::unsafe_sensor_position, std::nullopt, context);
+                if (response == Response::Retry) {
                     continue;
+                }
+                if (response == Response::Continue) {
+                    continue_with_snapshot = true;
+                    return true;
                 }
                 return false;
             } else if (std::abs(average_offset.x) > probing_config.sensor_position_update_threshold || std::abs(average_offset.y) > probing_config.sensor_position_update_threshold) {
@@ -1140,8 +1207,13 @@ bool run(uint8_t r_param, uint8_t probe_count, Context context, const ProgressCa
             log_error(ToolOffsetCalib, "Z offset spread too large: %.3f (limit %.3f)",
                 static_cast<double>(spread.z), static_cast<double>(MAX_Z_OFFSET_DIFFERENCE));
             log_biggest_outlier(outlier, Z_AXIS);
-            if (prompt_retry(PhaseToolOffsetsCalibration::unsafe_z_offset, outlier, context) == Response::Retry) {
+            const auto response = prompt_retry(PhaseToolOffsetsCalibration::unsafe_z_offset, outlier, context);
+            if (response == Response::Retry) {
                 continue;
+            }
+            if (response == Response::Continue) {
+                continue_with_snapshot = true;
+                return true;
             }
             return false;
         }
